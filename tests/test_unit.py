@@ -131,7 +131,8 @@ class TestConfigAndHistory(unittest.TestCase):
         with open(self.test_history_file, "w") as f:
             f.write("invalid json history")
 
-        self.assertEqual(load_history(), [])
+        with self.assertRaises(utils.StorageError):
+            load_history()
 
     def test_save_history_success(self):
         history_data = [

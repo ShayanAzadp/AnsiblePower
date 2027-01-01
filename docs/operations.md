@@ -139,3 +139,6 @@ The runner writes private stdout and stderr files in `data/history.db.logs/`.
 The run page shows partial output during a run. These files survive restarts and
 remain on disk when you delete a history row. Use JSON exports for history that
 you want to import back into the app. CSV exports are available for analysis.
+
+An older `data/history.json` is imported into `history.db` once and then left
+in place as a backup. Clearing history does not import it again.
