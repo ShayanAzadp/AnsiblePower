@@ -552,12 +552,13 @@ def test_concurrent_initialization_migrates_once(mock_history):
     assert len(utils.load_history()) == 1
 
 
-@pytest.mark.parametrize("broken", ["{not json", "{}"])
+@pytest.mark.parametrize("broken", ["{not json", "{}", '["invalid record"]'])
 def test_unreadable_legacy_history_is_retried_after_repair(mock_history, broken):
     source = Path(mock_history)
     valid = source.read_text()
     source.write_text(broken)
-    assert utils.load_history() == []
+    with pytest.raises(utils.StorageError):
+        utils.load_history()
     assert source.read_text() == broken
     source.write_text(valid)
     assert len(utils.load_history()) == 1
@@ -572,3 +573,26 @@ def test_failed_migration_rolls_back_and_retries(mock_history):
         utils.load_history()
     source.write_text(valid)
     assert len(utils.load_history()) == 1
+
+
+def test_failed_migration_retries_after_sqlite_history_is_used(mock_history):
+    source = Path(mock_history)
+    valid = source.read_text()
+    record = json.loads(valid)[0]
+    source.write_text(json.dumps([record, {**record, "output": None}]))
+    with pytest.raises(utils.StorageError):
+        utils.load_history()
+
+    with sqlite3.connect(utils.get_history_db_file()) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        conn.execute(
+            "INSERT INTO playbook_runs (action, playbook, output, time) "
+            "VALUES (?, ?, ?, ?)",
+            ("run", "new.yml", "", "now"),
+        )
+
+    source.write_text(valid)
+    assert {record["playbook"] for record in utils.load_history()} == {
+        "new.yml",
+        record["playbook"],
+    }

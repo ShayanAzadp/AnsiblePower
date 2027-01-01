@@ -261,19 +261,16 @@ def _history_records_to_rows(history):
 
 
 def _import_legacy_history(conn):
-    """Import history.json, keeping it as a backup. Return False to retry later."""
-    # AUTOINCREMENT remembers deleted rows, so history cleared before upgrading stays cleared.
-    used = conn.execute("SELECT 1 FROM sqlite_sequence WHERE name = 'playbook_runs'").fetchone()
-    if used or not os.path.exists(HISTORY_FILE):
-        return True
-    try:
-        with open(HISTORY_FILE, "r") as f:
-            history = json.load(f)
-        if not isinstance(history, list):
-            raise ValueError("expected a list of records")
-    except ValueError as e:
-        logger.error("Error parsing history.json for migration: %s", e)
-        return False
+    """Import history.json, keeping it as a backup."""
+    with open(HISTORY_FILE, "r") as f:
+        history = json.load(f)
+
+    if not isinstance(history, list):
+        raise ValueError("Expected a list of records")
+
+    if any(not isinstance(record, dict) for record in history):
+        raise ValueError("Invalid history record")
+
     conn.executemany("""
         INSERT INTO playbook_runs
         (action, playbook, output, time, state, exit_code, started_at, finished_at, duration, job_id)
@@ -303,10 +300,26 @@ def init_history_db():
             """)
 
             ensure_history_schema(conn)
-            # One lock covers the check, import, and marker, so workers migrate only once.
             conn.execute("BEGIN IMMEDIATE")
-            migrated = conn.execute("PRAGMA user_version").fetchone()[0]
-            if not migrated and _import_legacy_history(conn):
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+            if version == 0:
+                used = conn.execute(
+                    "SELECT 1 FROM sqlite_sequence WHERE name = 'playbook_runs'"
+                ).fetchone()
+
+                if used or not os.path.exists(HISTORY_FILE):
+                    conn.execute("PRAGMA user_version = 1")
+                else:
+                    conn.execute("PRAGMA user_version = 2")
+
+            conn.commit()
+
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+            if version == 2:
+                _import_legacy_history(conn)
                 conn.execute("PRAGMA user_version = 1")
     except Exception as e:
         logger.error("Error initializing history database: %s", e)
