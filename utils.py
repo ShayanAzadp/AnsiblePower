@@ -260,6 +260,29 @@ def _history_records_to_rows(history):
     return rows
 
 
+def _import_legacy_history(conn):
+    """Import history.json, keeping it as a backup. Return False to retry later."""
+    # AUTOINCREMENT remembers deleted rows, so history cleared before upgrading stays cleared.
+    used = conn.execute("SELECT 1 FROM sqlite_sequence WHERE name = 'playbook_runs'").fetchone()
+    if used or not os.path.exists(HISTORY_FILE):
+        return True
+    try:
+        with open(HISTORY_FILE, "r") as f:
+            history = json.load(f)
+        if not isinstance(history, list):
+            raise ValueError("expected a list of records")
+    except ValueError as e:
+        logger.error("Error parsing history.json for migration: %s", e)
+        return False
+    conn.executemany("""
+        INSERT INTO playbook_runs
+        (action, playbook, output, time, state, exit_code, started_at, finished_at, duration, job_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, _history_records_to_rows(history))
+    logger.info("Migrated existing history.json records to SQLite")
+    return True
+
+
 def init_history_db():
     """Initialize SQLite history storage and migrate existing JSON history.
 
@@ -280,25 +303,11 @@ def init_history_db():
             """)
 
             ensure_history_schema(conn)
-            row_count = conn.execute(
-                "SELECT COUNT(*) FROM playbook_runs"
-            ).fetchone()[0]
-
-            if row_count == 0 and os.path.exists(HISTORY_FILE):
-                with open(HISTORY_FILE, "r") as f:
-                    try:
-                        history = json.load(f)
-                    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                        logger.error("Error parsing history.json for migration: %s", e)
-                        history = None
-
-                if isinstance(history, list):
-                    conn.executemany("""
-                        INSERT INTO playbook_runs
-                        (action, playbook, output, time, state, exit_code, started_at, finished_at, duration, job_id)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, _history_records_to_rows(history))
-                    logger.info("Migrated existing history.json records to SQLite")
+            # One lock covers the check, import, and marker, so workers migrate only once.
+            conn.execute("BEGIN IMMEDIATE")
+            migrated = conn.execute("PRAGMA user_version").fetchone()[0]
+            if not migrated and _import_legacy_history(conn):
+                conn.execute("PRAGMA user_version = 1")
     except Exception as e:
         logger.error("Error initializing history database: %s", e)
         raise StorageError(f"History database unavailable: {describe_storage_error(e)}") from e

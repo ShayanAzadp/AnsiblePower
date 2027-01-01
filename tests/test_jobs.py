@@ -1,8 +1,12 @@
 """Queue races, durable results, input repair, and runner failure behavior."""
+import json
+import sqlite3
+import subprocess
 import sys
 import time
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -506,3 +510,65 @@ def test_real_0_byte_reserved_finalization_file_overwrite_works(tmp_path):
     assert marker["exit_code"] == 0
     assert "Storage disk is full" in marker["error"]
 
+
+def clear(client):
+    assert client.post("/settings/clear_history").status_code == 200
+
+
+def delete_last(client):
+    assert client.post(f"/history/delete/{utils.load_history()[0]['id']}").status_code == 200
+
+
+def import_empty(client):
+    file = (BytesIO(b"[]"), "history.json")
+    assert client.post("/history/import_history", data={"file": file}).status_code == 200
+
+
+@pytest.mark.parametrize("empty_history", [clear, delete_last, import_empty])
+def test_emptied_history_stays_empty(flask_client, mock_history, empty_history):
+    backup = Path(mock_history).read_bytes()
+    assert len(utils.load_history()) == 1
+    empty_history(flask_client)
+    assert utils.load_history() == []
+    # A new process has no in-memory state to rely on.
+    restarted = "import sys, utils; utils.HISTORY_FILE = sys.argv[1]; print(utils.load_history())"
+    result = subprocess.run([sys.executable, "-c", restarted, mock_history], cwd=utils.BASE_DIR,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "[]"
+    assert Path(mock_history).read_bytes() == backup
+
+
+def test_history_cleared_before_upgrade_stays_empty(mock_history):
+    utils.load_history()
+    with sqlite3.connect(utils.get_history_db_file()) as conn:
+        conn.execute("DELETE FROM playbook_runs")
+        conn.execute("PRAGMA user_version = 0")
+    assert utils.load_history() == []
+
+
+def test_concurrent_initialization_migrates_once(mock_history):
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda _: utils.init_history_db(), range(8)))
+    assert len(utils.load_history()) == 1
+
+
+@pytest.mark.parametrize("broken", ["{not json", "{}"])
+def test_unreadable_legacy_history_is_retried_after_repair(mock_history, broken):
+    source = Path(mock_history)
+    valid = source.read_text()
+    source.write_text(broken)
+    assert utils.load_history() == []
+    assert source.read_text() == broken
+    source.write_text(valid)
+    assert len(utils.load_history()) == 1
+
+
+def test_failed_migration_rolls_back_and_retries(mock_history):
+    source = Path(mock_history)
+    valid = source.read_text()
+    record = json.loads(valid)[0]
+    source.write_text(json.dumps([record, {**record, "output": None}]))
+    with pytest.raises(utils.StorageError):
+        utils.load_history()
+    source.write_text(valid)
+    assert len(utils.load_history()) == 1
